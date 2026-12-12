@@ -59,6 +59,78 @@ std::expected<EthernetFrame, ParseError> parse_ethernet(std::span<const std::uin
         frame.payload = bytes.subspan(14);
     }
 
-
     return frame;
+}
+
+std::expected<IPv4Packet, ParseError> parse_ipv4(std::span<const std::uint8_t> bytes) {
+    // an ipv4 header is at least 20 bytes
+    if (bytes.size() < 20) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    const std::uint8_t version = static_cast<std::uint8_t>(bytes[0] >> 4);
+    // internet header length is a 4 byte segment of the full header
+    const std::uint8_t internet_header_length = static_cast<std::uint8_t>(bytes[0] & 0x0F);
+    const std::uint8_t header_length = static_cast<std::uint8_t>(internet_header_length * 4);
+    const std::uint16_t total_length = read_u16(bytes, 2).value();
+
+    // Header length is measured in 4-byte blocks so less than 20 bytes or more than the total packet is invalid
+    if (version != 4 || internet_header_length < 5 || total_length < header_length) {
+        return std::unexpected(ParseError::Malformed);
+    }
+
+    if (bytes.size() < header_length || bytes.size() < total_length) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    IPv4Packet packet{};
+    packet.header_length = header_length;
+    packet.protocol = bytes[9];
+    packet.source_ip = read_u32(bytes, 12).value();
+    packet.destination_ip = read_u32(bytes, 16).value();
+    // stop at total_length, ignore any extra padding
+    packet.payload = bytes.subspan(header_length, total_length - header_length);
+
+    return packet;
+}
+
+std::expected<IPv6Packet, ParseError> parse_ipv6(std::span<const std::uint8_t> bytes) {
+    // minimum size of an ipv6 header is 40 bytes
+    if (bytes.size() < 40) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    const std::uint8_t version = static_cast<std::uint8_t>(bytes[0] >> 4);
+    if (version != 6) {
+        return std::unexpected(ParseError::Malformed);
+    }
+
+    const std::uint16_t payload_length = read_u16(bytes, 4).value();
+    const std::size_t required_size = 40 + static_cast<std::size_t>(payload_length);
+    if (bytes.size() < required_size) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    const std::uint8_t next_header = bytes[6];
+    if (next_header != 6 && next_header != 17 && next_header != 58) {
+        return std::unexpected(ParseError::Unsupported);
+    }
+
+    IPv6Packet packet{};
+    packet.next_header = next_header;
+    packet.source_ip = {
+        bytes[8],  bytes[9],  bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15],
+        bytes[16], bytes[17], bytes[18], bytes[19],
+        bytes[20], bytes[21], bytes[22], bytes[23]
+    };
+    packet.destination_ip = {
+        bytes[24], bytes[25], bytes[26], bytes[27],
+        bytes[28], bytes[29], bytes[30], bytes[31],
+        bytes[32], bytes[33], bytes[34], bytes[35],
+        bytes[36], bytes[37], bytes[38], bytes[39]
+    };
+    packet.payload = bytes.subspan(40, payload_length);
+
+    return packet;
 }

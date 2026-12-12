@@ -23,5 +23,21 @@ struct EthernetFrame {
     std::optional<std::uint16_t> vlan;
     std::span<const std::uint8_t> payload;
 };
-
 std::expected<EthernetFrame, ParseError> parse_ethernet(std::span<const std::uint8_t> bytes);
+
+struct IPv4Packet {
+    std::uint8_t header_length;
+    std::uint8_t protocol;
+    std::uint32_t source_ip;
+    std::uint32_t destination_ip;
+    std::span<const std::uint8_t> payload;
+};
+std::expected<IPv4Packet, ParseError> parse_ipv4(std::span<const std::uint8_t> bytes);
+
+struct IPv6Packet {
+    std::uint8_t next_header;
+    std::array<std::uint8_t, 16> source_ip;
+    std::array<std::uint8_t, 16> destination_ip;
+    std::span<const std::uint8_t> payload;
+};
+std::expected<IPv6Packet, ParseError> parse_ipv6(std::span<const std::uint8_t> bytes);
