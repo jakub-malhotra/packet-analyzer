@@ -54,3 +54,10 @@ struct TCPSegment {
     bool rst;
 };
 std::expected<TCPSegment, ParseError> parse_tcp(std::span<const std::uint8_t> bytes);
+
+struct UDPDatagram {
+    std::uint16_t source_port;
+    std::uint16_t destination_port;
+    std::span<const std::uint8_t> payload;
+};
+std::expected<UDPDatagram, ParseError> parse_udp(std::span<const std::uint8_t> bytes);

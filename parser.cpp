@@ -184,3 +184,31 @@ std::expected<TCPSegment, ParseError> parse_tcp(std::span<const std::uint8_t> by
         .rst = (control_flags & kFlagRstMask) != 0,
     };
 }
+
+std::expected<UDPDatagram, ParseError> parse_udp(std::span<const std::uint8_t> bytes) {
+    // a udp header is always 8 bytes, 2 source port, 2 destination port, 2 length, 2 checksum
+    if (bytes.size() < 8) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    const std::uint16_t udp_length = read_u16(bytes, 4).value();
+
+    // udp's length field includes the header so a value under 8 is impossible
+    if (udp_length < 8) {
+        return std::unexpected(ParseError::Malformed);
+    }
+
+    if (bytes.size() < udp_length) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    const std::uint16_t source_port = read_u16(bytes, 0).value();
+    const std::uint16_t destination_port = read_u16(bytes, 2).value();
+    const std::size_t payload_length = udp_length - 8;
+
+    return UDPDatagram{
+        .source_port = source_port,
+        .destination_port = destination_port,
+        .payload = bytes.subspan(8, payload_length),
+    };
+}
