@@ -134,3 +134,53 @@ std::expected<IPv6Packet, ParseError> parse_ipv6(std::span<const std::uint8_t> b
 
     return packet;
 }
+
+// Unnamed namespace keeps these TCP constants private to parser.cpp
+namespace {
+constexpr std::uint8_t kMinimumTcpHeaderBytes = 20;
+constexpr std::uint8_t kMinimumDataOffsetWords = 5;
+constexpr std::uint8_t kBytesPerWord = 4;
+
+constexpr std::uint8_t kDataOffsetByteIndex = 12;
+constexpr std::uint8_t kControlFlagsByteIndex = 13;
+constexpr std::uint16_t kSourcePortByteOffset = 0;
+constexpr std::uint16_t kDestinationPortByteOffset = 2;
+
+constexpr std::uint8_t kFlagFinMask = 0x01;
+constexpr std::uint8_t kFlagSynMask = 0x02;
+constexpr std::uint8_t kFlagRstMask = 0x04;
+// ack jumps to the next bit from the previous flag at 0x10
+constexpr std::uint8_t kFlagAckMask = 0x10;
+}
+
+std::expected<TCPSegment, ParseError> parse_tcp(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < kMinimumTcpHeaderBytes) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    // opposite to ipv4 the header length is the top 4 bits of byte 12
+    const std::uint8_t data_offset_words =
+        static_cast<std::uint8_t>(bytes[kDataOffsetByteIndex] >> 4);
+    if (data_offset_words < kMinimumDataOffsetWords) {
+        return std::unexpected(ParseError::Malformed);
+    }
+
+    const std::uint8_t header_length =
+        static_cast<std::uint8_t>(data_offset_words * kBytesPerWord);
+    if (bytes.size() < header_length) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    const std::uint8_t control_flags = bytes[kControlFlagsByteIndex];
+
+    return TCPSegment{
+        .source_port = read_u16(bytes, kSourcePortByteOffset).value(),
+        .destination_port = read_u16(bytes, kDestinationPortByteOffset).value(),
+        .header_length = header_length,
+        .payload = bytes.subspan(header_length),
+        .syn = (control_flags & kFlagSynMask) != 0,
+        .ack = (control_flags & kFlagAckMask) != 0,
+        .fin = (control_flags & kFlagFinMask) != 0,
+        .rst = (control_flags & kFlagRstMask) != 0,
+    };
+}

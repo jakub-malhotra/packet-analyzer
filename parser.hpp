@@ -41,3 +41,16 @@ struct IPv6Packet {
     std::span<const std::uint8_t> payload;
 };
 std::expected<IPv6Packet, ParseError> parse_ipv6(std::span<const std::uint8_t> bytes);
+
+struct TCPSegment {
+    std::uint16_t source_port;
+    std::uint16_t destination_port;
+    std::uint8_t header_length;
+    std::span<const std::uint8_t> payload;
+    // sychronize / acknowledge / finish / reset
+    bool syn;
+    bool ack;
+    bool fin;
+    bool rst;
+};
+std::expected<TCPSegment, ParseError> parse_tcp(std::span<const std::uint8_t> bytes);
