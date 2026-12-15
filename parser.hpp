@@ -5,6 +5,7 @@
 #include <span>
 #include <array>
 #include <optional>
+#include <string>
 
 enum class ParseError {
     Truncated,
@@ -61,3 +62,10 @@ struct UDPDatagram {
     std::span<const std::uint8_t> payload;
 };
 std::expected<UDPDatagram, ParseError> parse_udp(std::span<const std::uint8_t> bytes);
+
+struct DNSMessage {
+    bool is_response;
+    std::uint8_t response_code;
+    std::string question_name;
+};
+std::expected<DNSMessage, ParseError> parse_dns(std::span<const std::uint8_t> bytes);

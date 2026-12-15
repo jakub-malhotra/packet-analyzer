@@ -158,7 +158,7 @@ std::expected<TCPSegment, ParseError> parse_tcp(std::span<const std::uint8_t> by
         return std::unexpected(ParseError::Truncated);
     }
 
-    // opposite to ipv4 the header length is the top 4 bits of byte 12
+    // opoffsetite to ipv4 the header length is the top 4 bits of byte 12
     const std::uint8_t data_offset_words =
         static_cast<std::uint8_t>(bytes[kDataOffsetByteIndex] >> 4);
     if (data_offset_words < kMinimumDataOffsetWords) {
@@ -193,7 +193,7 @@ std::expected<UDPDatagram, ParseError> parse_udp(std::span<const std::uint8_t> b
 
     const std::uint16_t udp_length = read_u16(bytes, 4).value();
 
-    // udp's length field includes the header so a value under 8 is impossible
+    // udp's length field includes the header so a value under 8 is imoffsetsible
     if (udp_length < 8) {
         return std::unexpected(ParseError::Malformed);
     }
@@ -211,4 +211,86 @@ std::expected<UDPDatagram, ParseError> parse_udp(std::span<const std::uint8_t> b
         .destination_port = destination_port,
         .payload = bytes.subspan(8, payload_length),
     };
+}
+
+std::expected<DNSMessage, ParseError> parse_dns(std::span<const std::uint8_t> bytes) {
+    // DNS header is 12 bytes
+    if (bytes.size() < 12) {
+        return std::unexpected(ParseError::Truncated);
+    }
+
+    const std::uint16_t flags = read_u16(bytes, 2).value();
+    const std::uint16_t question_count = read_u16(bytes, 4).value();
+
+    DNSMessage message{};
+    message.is_response = (flags & 0x8000) != 0;
+    message.response_code = static_cast<std::uint8_t>(flags & 0x000F);
+
+    if (question_count == 0) {
+        return message;
+    }
+
+    // QNAME starts right after the 12 byte header
+    std::size_t offset = 12;
+    std::size_t jumps = 0;
+
+    while (true) {
+        const auto length_result = read_u8(bytes, offset);
+        if (!length_result) {
+            return std::unexpected(ParseError::Truncated);
+        }
+
+        const std::uint8_t label_length = *length_result;
+
+        // 0 marks the end of the domain name
+        if (label_length == 0) {
+            break;
+        }
+
+        // Top 2 bits clear means a normal label
+        if ((label_length & 0xC0) == 0) {
+            if (bytes.size() - (offset + 1) < label_length) {
+                return std::unexpected(ParseError::Truncated);
+            }
+
+            if (!message.question_name.empty()) {
+                message.question_name += '.';
+            }
+
+            message.question_name.append(reinterpret_cast<const char*>(&bytes[offset + 1]), label_length);
+
+            // 253 characters max
+            if (message.question_name.size() > 253) {
+                return std::unexpected(ParseError::Malformed);
+            }
+
+            offset += 1 + label_length;
+        }
+        // Top 2 bits set (0xC0) means a 2 byte compression pointer
+        else if ((label_length & 0xC0) == 0xC0) {
+            const auto pointer_result = read_u16(bytes, offset);
+            if (!pointer_result) {
+                return std::unexpected(ParseError::Truncated);
+            }
+
+            // prevent infinite pointing around from a broken or malicious packet
+            ++jumps;
+            if (jumps > 16) {
+                return std::unexpected(ParseError::Malformed);
+            }
+
+            const std::size_t target_offset = *pointer_result & 0x3FFF;
+            if (target_offset >= bytes.size()) {
+                return std::unexpected(ParseError::Malformed);
+            }
+
+            offset = target_offset;
+        }
+        // 0x40 or 0x80 top bits are invalid/
+        else {
+            return std::unexpected(ParseError::Malformed);
+        }
+    }
+
+    return message;
 }
