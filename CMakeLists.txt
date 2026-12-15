@@ -20,5 +20,17 @@ target_link_options(packet_parser PUBLIC
 
 enable_testing()
 
+# GoogleTest
+include(FetchContent)
+FetchContent_Declare(
+    googletest
+    URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
+)
+FetchContent_MakeAvailable(googletest)
+add_executable(parser_tests parser_tests.cpp)
+target_link_libraries(parser_tests PRIVATE packet_parser GTest::gtest_main)
+include(GoogleTest)
+gtest_discover_tests(parser_tests)
+
 add_test(NAME UsageFailsWithoutArgs COMMAND packet-analyzer)
 set_tests_properties(UsageFailsWithoutArgs PROPERTIES WILL_FAIL TRUE)
