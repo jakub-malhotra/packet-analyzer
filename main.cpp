@@ -34,7 +34,7 @@ int main(int argc, char* argv[]) {
     struct pcap_pkthdr* header = nullptr;
     const u_char* data = nullptr;
 
-// main parsing loop
+    // main parsing loop
     int read_result = 0;
     while ((read_result = pcap_next_ex(handle, &header, &data)) == 1) {
         std::string source_ip;
@@ -81,7 +81,7 @@ int main(int argc, char* argv[]) {
                   << tcp_source_port << '\t' << tcp_destination_port << '\n';
     }
 
-    //error check
+    // error check
     if (read_result == -1) {
         std::cerr << "Error reading packet: " << pcap_geterr(handle) << '\n';
         pcap_close(handle);

@@ -5,7 +5,7 @@ std::expected<std::uint8_t, ParseError> read_u8(std::span<const std::uint8_t> by
         return std::unexpected(ParseError::Truncated);
     }
 
-    // a single byte with no endianess
+    // a single byte with no endianness
     return bytes[offset];
 }
 
@@ -158,7 +158,7 @@ std::expected<TCPSegment, ParseError> parse_tcp(std::span<const std::uint8_t> by
         return std::unexpected(ParseError::Truncated);
     }
 
-    // opoffsetite to ipv4 the header length is the top 4 bits of byte 12
+    // opposite to ipv4 the header length is the top 4 bits of byte 12
     const std::uint8_t data_offset_words =
         static_cast<std::uint8_t>(bytes[kDataOffsetByteIndex] >> 4);
     if (data_offset_words < kMinimumDataOffsetWords) {
@@ -193,7 +193,7 @@ std::expected<UDPDatagram, ParseError> parse_udp(std::span<const std::uint8_t> b
 
     const std::uint16_t udp_length = read_u16(bytes, 4).value();
 
-    // udp's length field includes the header so a value under 8 is imoffsetsible
+    // udp's length field includes the header so a value under 8 is impossible
     if (udp_length < 8) {
         return std::unexpected(ParseError::Malformed);
     }
@@ -286,7 +286,7 @@ std::expected<DNSMessage, ParseError> parse_dns(std::span<const std::uint8_t> by
 
             offset = target_offset;
         }
-        // 0x40 or 0x80 top bits are invalid/
+        // 0x40 or 0x80 top bits are invalid
         else {
             return std::unexpected(ParseError::Malformed);
         }

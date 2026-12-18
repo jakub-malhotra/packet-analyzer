@@ -48,7 +48,7 @@ struct TCPSegment {
     std::uint16_t destination_port;
     std::uint8_t header_length;
     std::span<const std::uint8_t> payload;
-    // sychronize / acknowledge / finish / reset
+    // synchronize / acknowledge / finish / reset
     bool syn;
     bool ack;
     bool fin;
