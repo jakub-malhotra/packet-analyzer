@@ -7,3 +7,84 @@ DirectionalFlowKey make_flow_key(const Endpoint& source, const Endpoint& destina
     }
     return {{destination, source, protocol}, false};
 }
+
+// Helpers to avoid repeating code across smaller_endpoint and larger_endpoint.
+namespace {
+    std::size_t mix_number(std::size_t hash_value, std::size_t number) {
+        // multiplying by an odd prime and adding the number makes sure the resulting hash is different 
+        return hash_value * 31 + number;
+    }
+
+    std::size_t mix_endpoint(std::size_t hash_value, const Endpoint& endpoint) {
+        if (std::holds_alternative<std::uint32_t>(endpoint.address)) {
+            hash_value = mix_number(hash_value, std::get<std::uint32_t>(endpoint.address));
+        } else {
+            const auto& ipv6_bytes = std::get<std::array<std::uint8_t, 16>>(endpoint.address);
+            for (std::uint8_t byte : ipv6_bytes) {
+                hash_value = mix_number(hash_value, byte);
+            }
+        }
+
+        hash_value = mix_number(hash_value, endpoint.port);
+        return hash_value;
+    }
+}
+
+std::size_t FlowKeyHash::operator()(const FlowKey& key) const noexcept {
+    std::size_t hash_value = 0;
+    hash_value = mix_endpoint(hash_value, key.smaller_endpoint);
+    hash_value = mix_endpoint(hash_value, key.larger_endpoint);
+    return mix_number(hash_value, key.protocol);
+}
+
+const FlowMap& FlowTracker::flows() const noexcept {
+    return active_flows;
+}
+
+void FlowTracker::record_packet(
+    const Endpoint& source,
+    const Endpoint& destination,
+    std::uint8_t protocol,
+    std::uint64_t byte_count,
+    std::uint64_t timestamp_microseconds,
+    const std::optional<TCPSegment>& tcp_segment
+) {
+    // make key in a standard form
+    DirectionalFlowKey directional_key = make_flow_key(source, destination, protocol);
+
+    // find or insert in hash table
+    auto [iterator, is_new_flow] = active_flows.try_emplace(directional_key.key);
+    FlowRecord& record = iterator->second;
+
+    // timestamps
+    if (is_new_flow) {
+        record.first_seen_microseconds = timestamp_microseconds;
+    }
+    record.last_seen_microseconds = timestamp_microseconds;
+
+    // directional counters
+    if (directional_key.is_smaller_to_larger) {
+        record.packets_smaller_to_larger += 1;
+        record.bytes_smaller_to_larger += byte_count;
+    } else {
+        record.packets_larger_to_smaller += 1;
+        record.bytes_larger_to_smaller += byte_count;
+    }
+
+    // TCP flags seen, once true stays true
+    if (tcp_segment.has_value()) {
+        if (tcp_segment->syn) {
+            record.syn_seen = true;
+        }
+        if (tcp_segment->ack) {
+            record.ack_seen = true;
+        }
+        if (tcp_segment->fin) {
+            record.fin_seen = true;
+        }
+        if (tcp_segment->rst) {
+            record.rst_seen = true;
+        }
+    }
+}
+

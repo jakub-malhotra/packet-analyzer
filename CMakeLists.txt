@@ -8,7 +8,8 @@ add_library(packet_parser parser.cpp)
 add_library(flow_tracker flow_tracker.cpp)
 add_executable(packet-analyzer main.cpp)
 
-target_link_libraries(packet-analyzer PRIVATE packet_parser pcap)
+target_link_libraries(flow_tracker PUBLIC packet_parser)
+target_link_libraries(packet-analyzer PRIVATE packet_parser flow_tracker pcap)
 
 target_compile_options(packet_parser PUBLIC
     $<$<CONFIG:Debug>:-fsanitize=address,undefined>
@@ -29,7 +30,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(googletest)
 add_executable(parser_tests parser_tests.cpp)
-target_link_libraries(parser_tests PRIVATE packet_parser GTest::gtest_main)
+target_link_libraries(parser_tests PRIVATE packet_parser flow_tracker GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(parser_tests)
 
