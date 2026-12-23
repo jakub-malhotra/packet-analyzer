@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(packet_parser parser.cpp)
+add_library(flow_tracker flow_tracker.cpp)
 add_executable(packet-analyzer main.cpp)
 
 target_link_libraries(packet-analyzer PRIVATE packet_parser pcap)
