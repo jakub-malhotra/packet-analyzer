@@ -76,14 +76,37 @@ void FlowTracker::record_packet(
         if (tcp_segment->syn) {
             record.syn_seen = true;
         }
+
         if (tcp_segment->ack) {
             record.ack_seen = true;
         }
+
         if (tcp_segment->fin) {
             record.fin_seen = true;
+            if (directional_key.is_smaller_to_larger) {
+                record.fin_seen_smaller_to_larger = true;
+            }
+            else {
+                record.fin_seen_larger_to_smaller = true;
+            }
         }
+
         if (tcp_segment->rst) {
             record.rst_seen = true;
+        }
+        
+        // check finals states (closed, closing) before active states so a trailing ACK during teardown doesn't push the flow back to Established.
+        if (record.rst_seen || (record.fin_seen_smaller_to_larger && record.fin_seen_larger_to_smaller)) {
+            record.tcp_state = TcpState::Closed;
+        }
+        else if (record.fin_seen) {
+            record.tcp_state = TcpState::Closing;
+        }
+        else if (record.packets_smaller_to_larger > 0 && record.packets_larger_to_smaller > 0) {
+            record.tcp_state = TcpState::Established;
+        }
+        else {
+            record.tcp_state = TcpState::New;
         }
     }
 }

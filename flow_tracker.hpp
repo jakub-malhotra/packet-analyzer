@@ -61,6 +61,8 @@ struct FlowRecord {
     bool ack_seen = false;
     bool fin_seen = false;
     bool rst_seen = false;
+    bool fin_seen_smaller_to_larger = false;
+    bool fin_seen_larger_to_smaller = false;
     TcpState tcp_state = TcpState::None;
 };
 
