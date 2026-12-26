@@ -44,6 +44,13 @@ const FlowMap& FlowTracker::flows() const noexcept {
     return active_flows;
 }
 
+FlowTracker::FlowTracker(std::size_t maximum_flows_limit) : maximum_flows(maximum_flows_limit) {}
+std::size_t FlowTracker::evicted_flows() const noexcept {
+    return evicted_flow_count; 
+}
+
+
+
 void FlowTracker::record_packet(
     const Endpoint& source,
     const Endpoint& destination,
@@ -57,6 +64,17 @@ void FlowTracker::record_packet(
 
     // make key in a standard form
     DirectionalFlowKey directional_key = make_flow_key(source, destination, protocol);
+
+    // if the flow table is full, evict the oldest flow only if the room is needed when a new flow arrives
+    if (!active_flows.contains(directional_key.key)) {
+        if (maximum_flows == 0) {
+            ++evicted_flow_count;
+            return;
+        }
+        if (active_flows.size() >= maximum_flows) {
+            evict_oldest_flow();
+        }
+    }
 
     // find or insert in hash table
     auto [iterator, is_new_flow] = active_flows.try_emplace(directional_key.key);
@@ -142,3 +160,17 @@ std::size_t FlowTracker::expire_idle_flows(std::uint64_t current_timestamp_micro
     return expired_count;
 }
 
+// Drops the flow that has been quiet the longest so random source floods can't exhaust RAM.
+void FlowTracker::evict_oldest_flow() {
+    if (active_flows.empty()) {
+        return;
+    }
+    auto oldest_iterator = active_flows.begin();
+    for (auto iterator = active_flows.begin(); iterator != active_flows.end(); ++iterator) {
+        if (iterator->second.last_seen_microseconds < oldest_iterator->second.last_seen_microseconds) {
+            oldest_iterator = iterator;
+        }
+    }
+    active_flows.erase(oldest_iterator);
+    ++evicted_flow_count;
+}

@@ -78,7 +78,15 @@ public:
     void record_packet(const Endpoint& source, const Endpoint& destination, std::uint8_t protocol, std::uint64_t byte_count, std::uint64_t timestamp_microseconds, const std::optional<TCPSegment>& tcp_segment = std::nullopt);
     const FlowMap& flows() const noexcept;
     std::size_t expire_idle_flows(std::uint64_t current_timestamp_microseconds);
+    
+    explicit FlowTracker(std::size_t maximum_flows = 1'000'000);
+    std::size_t evicted_flows() const noexcept;
         
 private:
     FlowMap active_flows;
+
+    // helper to evict and vars
+    void evict_oldest_flow();
+    std::size_t maximum_flows;
+    std::size_t evicted_flow_count = 0;
 };
