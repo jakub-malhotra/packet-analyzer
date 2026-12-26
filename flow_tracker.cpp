@@ -28,6 +28,9 @@ namespace {
         hash_value = mix_number(hash_value, endpoint.port);
         return hash_value;
     }
+    // 60 seconds for TCP, 30 seconds for UDP
+    constexpr std::uint64_t kTcpIdleTimeoutMicroseconds = 60'000'000;
+    constexpr std::uint64_t kUdpIdleTimeoutMicroseconds = 30'000'000;
 }
 
 std::size_t FlowKeyHash::operator()(const FlowKey& key) const noexcept {
@@ -49,6 +52,9 @@ void FlowTracker::record_packet(
     std::uint64_t timestamp_microseconds,
     const std::optional<TCPSegment>& tcp_segment
 ) {
+    // Clean up stale flows using the incoming packets capture clock
+    expire_idle_flows(timestamp_microseconds);
+
     // make key in a standard form
     DirectionalFlowKey directional_key = make_flow_key(source, destination, protocol);
 
@@ -60,7 +66,9 @@ void FlowTracker::record_packet(
     if (is_new_flow) {
         record.first_seen_microseconds = timestamp_microseconds;
     }
-    record.last_seen_microseconds = timestamp_microseconds;
+    if (timestamp_microseconds > record.last_seen_microseconds) {
+        record.last_seen_microseconds = timestamp_microseconds;
+    }
 
     // directional counters
     if (directional_key.is_smaller_to_larger) {
@@ -109,5 +117,28 @@ void FlowTracker::record_packet(
             record.tcp_state = TcpState::New;
         }
     }
+}
+
+std::size_t FlowTracker::expire_idle_flows(std::uint64_t current_timestamp_microseconds) {
+    std::size_t expired_count = 0;
+
+    for (auto iterator = active_flows.begin(); iterator != active_flows.end(); ) {
+        std::uint64_t idle_timeout = kUdpIdleTimeoutMicroseconds;
+        // 6 for TCP
+        if (iterator->first.protocol == 6) {
+            idle_timeout = kTcpIdleTimeoutMicroseconds;
+        }
+
+        // Check that time moved forward first so subtracting never goes negative.
+        bool should_expire = current_timestamp_microseconds > iterator->second.last_seen_microseconds && (current_timestamp_microseconds - iterator->second.last_seen_microseconds) > idle_timeout;
+        if (should_expire) {
+            // erase() destroys the current slot and returns the next safe iterator so the loop wont crash
+            iterator = active_flows.erase(iterator);
+            ++expired_count;
+        } else {
+            ++iterator;
+        }
+    }
+    return expired_count;
 }
 

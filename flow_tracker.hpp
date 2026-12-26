@@ -77,6 +77,7 @@ class FlowTracker {
 public:
     void record_packet(const Endpoint& source, const Endpoint& destination, std::uint8_t protocol, std::uint64_t byte_count, std::uint64_t timestamp_microseconds, const std::optional<TCPSegment>& tcp_segment = std::nullopt);
     const FlowMap& flows() const noexcept;
+    std::size_t expire_idle_flows(std::uint64_t current_timestamp_microseconds);
         
 private:
     FlowMap active_flows;
