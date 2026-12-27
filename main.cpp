@@ -1,25 +1,104 @@
 #include <pcap/pcap.h>
+#include <arpa/inet.h>
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <format>
 #include <iostream>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
 #include "parser.hpp"
+#include "flow_tracker.hpp"
 
-// unpacks 32 bits 1 byte at a time and formats into a string
-std::string format_ipv4(std::uint32_t ip) {
-    return std::to_string((ip >> 24) & 0xFF) + "." +
-           std::to_string((ip >> 16) & 0xFF) + "." +
-           std::to_string((ip >> 8) & 0xFF) + "." +
-           std::to_string(ip & 0xFF);
+// Formats an ipv4 and ipv6 address with port 
+std::string format_endpoint(const Endpoint& endpoint) {
+    std::string address_text;
+
+    if (std::holds_alternative<std::uint32_t>(endpoint.address)) {
+        const std::uint32_t ip = std::get<std::uint32_t>(endpoint.address);
+        address_text =
+            std::to_string((ip >> 24) & 0xFF) + "." +
+            std::to_string((ip >> 16) & 0xFF) + "." +
+            std::to_string((ip >> 8) & 0xFF) + "." +
+            std::to_string(ip & 0xFF);
+        return address_text + ":" + std::to_string(endpoint.port);
+    }
+
+    const auto& ipv6_bytes = std::get<std::array<std::uint8_t, 16>>(endpoint.address);
+    char buffer[INET6_ADDRSTRLEN]{};
+    if (inet_ntop(AF_INET6, ipv6_bytes.data(), buffer, sizeof(buffer)) == nullptr) {
+        address_text = "invalid-ipv6";
+    } else {
+        address_text = buffer;
+    }
+
+    return "[" + address_text + "]:" + std::to_string(endpoint.port);
+}
+
+std::string_view format_tcp_state(TcpState state) {
+    switch (state) {
+        case TcpState::None:
+            return "-";
+        case TcpState::New:
+            return "NEW";
+        case TcpState::Established:
+            return "ESTABLISHED";
+        case TcpState::Closing:
+            return "CLOSING";
+        case TcpState::Closed:
+            return "CLOSED";
+    }
+    return "-";
+}
+
+struct RankedFlow {
+    FlowKey key;
+    FlowRecord record;
+};
+
+// compares combined trafic from both directions so sorting puts heaviest flows first
+bool has_more_bytes(const RankedFlow& left, const RankedFlow& right) {
+    const std::uint64_t left_total =
+        left.record.bytes_smaller_to_larger + left.record.bytes_larger_to_smaller;
+    const std::uint64_t right_total =
+        right.record.bytes_smaller_to_larger + right.record.bytes_larger_to_smaller;
+    return left_total > right_total;
 }
 
 int main(int argc, char* argv[]) {
-    if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <capture.pcap>\n";
+
+    // argument parsing
+    std::string capture_path;
+    std::size_t top_count = 10;
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view argument = argv[index];
+
+        if (argument == "-r" && index + 1 < argc) {
+            capture_path = argv[++index];
+            continue;
+        }
+
+        if (argument == "--top" && index + 1 < argc) {
+            top_count = std::stoull(argv[++index]);
+            continue;
+        }
+
+        std::cerr << "Usage: " << argv[0] << " -r <capture.pcap> [--top <count>]\n";
         return 1;
     }
 
+    if (capture_path.empty()) {
+        std::cerr << "Usage: " << argv[0] << " -r <capture.pcap> [--top <count>]\n";
+        return 1;
+    }
+
+    // pcap setup
     char error_buffer[PCAP_ERRBUF_SIZE];
-    pcap_t* handle = pcap_open_offline(argv[1], error_buffer);
+    pcap_t* handle = pcap_open_offline(capture_path.c_str(), error_buffer);
     if (handle == nullptr) {
         std::cerr << "Error opening capture file: " << error_buffer << '\n';
         return 1;
@@ -35,12 +114,16 @@ int main(int argc, char* argv[]) {
     const u_char* data = nullptr;
 
     // main parsing loop
+    FlowTracker tracker;
     int read_result = 0;
     while ((read_result = pcap_next_ex(handle, &header, &data)) == 1) {
-        std::string source_ip;
-        std::string destination_ip;
-        std::string tcp_source_port;
-        std::string tcp_destination_port;
+        // convert header timestamp to microseconds
+        const std::uint64_t timestamp_microseconds =
+            (static_cast<std::uint64_t>(header->ts.tv_sec) * 1'000'000ULL) +
+            static_cast<std::uint64_t>(header->ts.tv_usec);
+
+        std::optional<IpAddress> source_address;
+        std::optional<IpAddress> destination_address;
 
         std::uint8_t transport_protocol = 0;
         std::span<const std::uint8_t> transport_payload{};
@@ -53,8 +136,8 @@ int main(int argc, char* argv[]) {
             const auto ipv4_packet = parse_ipv4(ethernet_frame->payload);
 
             if (ipv4_packet) {
-                source_ip = format_ipv4(ipv4_packet->source_ip);
-                destination_ip = format_ipv4(ipv4_packet->destination_ip);
+                source_address = ipv4_packet->source_ip;
+                destination_address = ipv4_packet->destination_ip;
                 transport_protocol = ipv4_packet->protocol;
                 transport_payload = ipv4_packet->payload;
             }
@@ -62,23 +145,38 @@ int main(int argc, char* argv[]) {
             const auto ipv6_packet = parse_ipv6(ethernet_frame->payload);
 
             if (ipv6_packet) {
+                source_address = ipv6_packet->source_ip;
+                destination_address = ipv6_packet->destination_ip;
                 transport_protocol = ipv6_packet->next_header;
                 transport_payload = ipv6_packet->payload;
             }
         }
 
-        // tcp 
-        if (transport_protocol == 6) {
-            const auto tcp_segment = parse_tcp(transport_payload);
-
-            if (tcp_segment) {
-                tcp_source_port = std::to_string(tcp_segment->source_port);
-                tcp_destination_port = std::to_string(tcp_segment->destination_port);
+        if (source_address.has_value() && destination_address.has_value()) {
+            if (transport_protocol == 6) {
+                const auto tcp_segment = parse_tcp(transport_payload);
+                if (tcp_segment) {
+                    // pass header->len to match how wireshark tallies bytes
+                    tracker.record_packet(
+                        Endpoint{*source_address, tcp_segment->source_port},
+                        Endpoint{*destination_address, tcp_segment->destination_port},
+                        6,
+                        header->len,
+                        timestamp_microseconds,
+                        *tcp_segment);
+                }
+            } else if (transport_protocol == 17) {
+                const auto udp_datagram = parse_udp(transport_payload);
+                if (udp_datagram) {
+                    tracker.record_packet(
+                        Endpoint{*source_address, udp_datagram->source_port},
+                        Endpoint{*destination_address, udp_datagram->destination_port},
+                        17,
+                        header->len,
+                        timestamp_microseconds);
+                }
             }
         }
-
-        std::cout << source_ip << '\t' << destination_ip << '\t'
-                  << tcp_source_port << '\t' << tcp_destination_port << '\n';
     }
 
     // error check
@@ -89,5 +187,65 @@ int main(int argc, char* argv[]) {
     }
 
     pcap_close(handle);
+
+    // hash tables cant be sorted in place so move to vector and sort there
+    std::vector<RankedFlow> ranked_flows;
+    ranked_flows.reserve(tracker.flows().size());
+    for (const auto& [key, record] : tracker.flows()) {
+        ranked_flows.push_back(RankedFlow{key, record});
+    }
+
+    std::sort(ranked_flows.begin(), ranked_flows.end(), has_more_bytes);
+
+    const std::size_t display_count = std::min(top_count, ranked_flows.size());
+
+    // Header + divider matching row column widths:
+    constexpr std::string_view header_format =
+        "{:>2}  {:<5}  {:<23}  {:<23}  {:>9}  {:>9}  {:>11}  {:>11}  {:>11}  {:>9}  {:<11}\n";
+    constexpr std::string_view row_format =
+        "{:>2}  {:<5}  {:<23}  {:<23}  {:>9}  {:>9}  {:>11}  {:>11}  {:>11}  {:>8.3f}s  {:<11}\n";
+
+    std::cout << std::format(
+        header_format,
+        "#", "Proto", "Endpoint A", "Endpoint B",
+        "A->B Pkts", "B->A Pkts", "A->B Bytes", "B->A Bytes", "Total Bytes",
+        "Duration", "State");
+    std::cout << std::string(143, '-') << '\n';
+
+    for (std::size_t index = 0; index < display_count; ++index) {
+        const RankedFlow& flow = ranked_flows[index];
+        const std::string_view protocol_name =
+            (flow.key.protocol == 6) ? "TCP" :
+            (flow.key.protocol == 17) ? "UDP" : "OTHER";
+
+        const std::uint64_t total_bytes =
+            flow.record.bytes_smaller_to_larger + flow.record.bytes_larger_to_smaller;
+
+        const std::uint64_t duration_microseconds =
+            (flow.record.last_seen_microseconds >= flow.record.first_seen_microseconds)
+                ? (flow.record.last_seen_microseconds - flow.record.first_seen_microseconds)
+                : 0ULL;
+        const double duration_seconds =
+            static_cast<double>(duration_microseconds) / 1'000'000.0;
+
+        std::cout << std::format(
+            row_format,
+            index + 1,
+            protocol_name,
+            format_endpoint(flow.key.smaller_endpoint),
+            format_endpoint(flow.key.larger_endpoint),
+            flow.record.packets_smaller_to_larger,
+            flow.record.packets_larger_to_smaller,
+            flow.record.bytes_smaller_to_larger,
+            flow.record.bytes_larger_to_smaller,
+            total_bytes,
+            duration_seconds,
+            format_tcp_state(flow.record.tcp_state));
+    }
+
+    if (tracker.evicted_flows() > 0) {
+        std::cout << "Evicted flows: " << tracker.evicted_flows() << '\n';
+    }
+
     return 0;
 }
