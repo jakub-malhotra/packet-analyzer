@@ -4,9 +4,10 @@ project(packet-analyzer CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_library(packet_parser parser.cpp)
-add_library(flow_tracker flow_tracker.cpp)
-add_executable(packet-analyzer main.cpp)
+add_library(packet_parser src/parser.cpp)
+target_include_directories(packet_parser PUBLIC include)
+add_library(flow_tracker src/flow_tracker.cpp)
+add_executable(packet-analyzer src/main.cpp)
 
 target_link_libraries(flow_tracker PUBLIC packet_parser)
 target_link_libraries(packet-analyzer PRIVATE packet_parser flow_tracker pcap)
@@ -29,7 +30,7 @@ FetchContent_Declare(
     URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
 )
 FetchContent_MakeAvailable(googletest)
-add_executable(parser_tests parser_tests.cpp flow_tracker_tests.cpp)
+add_executable(parser_tests tests/parser_tests.cpp tests/flow_tracker_tests.cpp)
 target_link_libraries(parser_tests PRIVATE packet_parser flow_tracker GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(parser_tests)
