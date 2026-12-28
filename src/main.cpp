@@ -133,6 +133,7 @@ int main(int argc, char* argv[]) {
         pcap_set_snaplen(handle, 256);
         pcap_set_promisc(handle, 1);
         pcap_set_timeout(handle, 100);
+        pcap_set_immediate_mode(handle, 1);
 
         const int activate_status = pcap_activate(handle);
         if (activate_status < 0) {
@@ -236,6 +237,13 @@ int main(int argc, char* argv[]) {
                         header->len,
                         timestamp_microseconds);
                 }
+            } else {
+                    tracker.record_packet(
+                    Endpoint{*source_address, 0},
+                    Endpoint{*destination_address, 0},
+                    transport_protocol,
+                    header->len,
+                    timestamp_microseconds);
             }
         }
     }
@@ -277,7 +285,9 @@ int main(int argc, char* argv[]) {
         const RankedFlow& flow = ranked_flows[index];
         const std::string_view protocol_name =
             (flow.key.protocol == 6) ? "TCP" :
-            (flow.key.protocol == 17) ? "UDP" : "OTHER";
+            (flow.key.protocol == 17) ? "UDP" :
+            (flow.key.protocol == 1) ? "ICMP" :
+            (flow.key.protocol == 58) ? "ICMP6" : "OTHER";
 
         const std::uint64_t total_bytes =
             flow.record.bytes_smaller_to_larger + flow.record.bytes_larger_to_smaller;
