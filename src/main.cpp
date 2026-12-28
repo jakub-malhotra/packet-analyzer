@@ -13,6 +13,8 @@
 #include <vector>
 #include "parser.hpp"
 #include "flow_tracker.hpp"
+#include <atomic>
+#include <csignal>
 
 // Formats an ipv4 and ipv6 address with port 
 std::string format_endpoint(const Endpoint& endpoint) {
@@ -69,10 +71,19 @@ bool has_more_bytes(const RankedFlow& left, const RankedFlow& right) {
     return left_total > right_total;
 }
 
+// signal handling
+std::atomic<bool> stop_requested{false};
+
+void handle_interrupt_signal(int) {
+    stop_requested.store(true);
+}
+
 int main(int argc, char* argv[]) {
+    std::signal(SIGINT, handle_interrupt_signal);
 
     // argument parsing
     std::string capture_path;
+    std::string interface_name;
     std::size_t top_count = 10;
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument = argv[index];
@@ -87,21 +98,48 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
+        if (argument == "-i" && index + 1 < argc) {
+            interface_name = argv[++index];
+            continue;
+        }
+
         std::cerr << "Usage: " << argv[0] << " -r <capture.pcap> [--top <count>]\n";
         return 1;
     }
 
-    if (capture_path.empty()) {
-        std::cerr << "Usage: " << argv[0] << " -r <capture.pcap> [--top <count>]\n";
+    if (capture_path.empty() == interface_name.empty()) {
+        std::cerr << "Usage: " << argv[0] << " (-r <capture.pcap> | -i <interface>) [--top <count>]\n";
         return 1;
     }
 
-    // pcap setup
-    char error_buffer[PCAP_ERRBUF_SIZE];
-    pcap_t* handle = pcap_open_offline(capture_path.c_str(), error_buffer);
-    if (handle == nullptr) {
-        std::cerr << "Error opening capture file: " << error_buffer << '\n';
-        return 1;
+// pcap setup
+    char error_buffer[PCAP_ERRBUF_SIZE]{};
+    pcap_t* handle = nullptr;
+
+    if (!capture_path.empty()) {
+        handle = pcap_open_offline(capture_path.c_str(), error_buffer);
+        if (handle == nullptr) {
+            std::cerr << "Error opening capture file: " << error_buffer << '\n';
+            return 1;
+        }
+    } else {
+        handle = pcap_create(interface_name.c_str(), error_buffer);
+        if (handle == nullptr) {
+            std::cerr << "Error creating live capture handle: " << error_buffer << '\n';
+            return 1;
+        }
+
+        // copy only first 256 bytes of each packet (enough for headers) and wake every 100ms so ctrl+c is responsive
+        pcap_set_snaplen(handle, 256);
+        pcap_set_promisc(handle, 1);
+        pcap_set_timeout(handle, 100);
+
+        const int activate_status = pcap_activate(handle);
+        if (activate_status < 0) {
+            std::cerr << "Error activating live capture: " << pcap_geterr(handle) << '\n';
+            pcap_close(handle);
+            return 1;
+        }
     }
 
     if (pcap_datalink(handle) != DLT_EN10MB) {
@@ -110,13 +148,36 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    struct bpf_program filter_program{};
+    // set filter to capture only ipv4 and ipv6 packets
+    if (pcap_compile(handle, &filter_program, "ip or ip6", 1, PCAP_NETMASK_UNKNOWN) == -1) {
+        std::cerr << "Error compiling BPF filter: " << pcap_geterr(handle) << '\n';
+        pcap_close(handle);
+        return 1;
+    }
+
+    if (pcap_setfilter(handle, &filter_program) == -1) {
+        std::cerr << "Error setting BPF filter: " << pcap_geterr(handle) << '\n';
+        pcap_freecode(&filter_program);
+        pcap_close(handle);
+        return 1;
+    }
+    pcap_freecode(&filter_program);
+
     struct pcap_pkthdr* header = nullptr;
     const u_char* data = nullptr;
 
     // main parsing loop
     FlowTracker tracker;
     int read_result = 0;
-    while ((read_result = pcap_next_ex(handle, &header, &data)) == 1) {
+    while (!stop_requested.load()) {
+        read_result = pcap_next_ex(handle, &header, &data);
+        if (read_result == 0) {
+            continue;
+        }
+        if (read_result != 1) {
+            break;
+        }
         // convert header timestamp to microseconds
         const std::uint64_t timestamp_microseconds =
             (static_cast<std::uint64_t>(header->ts.tv_sec) * 1'000'000ULL) +
@@ -180,7 +241,7 @@ int main(int argc, char* argv[]) {
     }
 
     // error check
-    if (read_result == -1) {
+    if (read_result == -1 && !stop_requested.load()) {
         std::cerr << "Error reading packet: " << pcap_geterr(handle) << '\n';
         pcap_close(handle);
         return 1;

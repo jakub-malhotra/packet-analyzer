@@ -1,4 +1,5 @@
 #include "parser.hpp"
+#include <algorithm>
 
 std::expected<std::uint8_t, ParseError> read_u8(std::span<const std::uint8_t> bytes, std::size_t offset) {
     if (offset > bytes.size() || bytes.size() - offset < 1) {
@@ -79,9 +80,12 @@ std::expected<IPv4Packet, ParseError> parse_ipv4(std::span<const std::uint8_t> b
         return std::unexpected(ParseError::Malformed);
     }
 
-    if (bytes.size() < header_length || bytes.size() < total_length) {
+    if (bytes.size() < header_length) {
         return std::unexpected(ParseError::Truncated);
     }
+
+    // clamp payload slice to captured bytes so live packets that are trimmed arent rejected
+    const std::size_t captured_end = std::min<std::size_t>(bytes.size(), total_length);
 
     IPv4Packet packet{};
     packet.header_length = header_length;
@@ -89,7 +93,7 @@ std::expected<IPv4Packet, ParseError> parse_ipv4(std::span<const std::uint8_t> b
     packet.source_ip = read_u32(bytes, 12).value();
     packet.destination_ip = read_u32(bytes, 16).value();
     // stop at total_length, ignore any extra padding
-    packet.payload = bytes.subspan(header_length, total_length - header_length);
+    packet.payload = bytes.subspan(header_length, captured_end - header_length);
 
     return packet;
 }
@@ -106,11 +110,8 @@ std::expected<IPv6Packet, ParseError> parse_ipv6(std::span<const std::uint8_t> b
     }
 
     const std::uint16_t payload_length = read_u16(bytes, 4).value();
-    const std::size_t required_size = 40 + static_cast<std::size_t>(payload_length);
-    if (bytes.size() < required_size) {
-        return std::unexpected(ParseError::Truncated);
-    }
-
+    const std::size_t captured_payload_length = std::min<std::size_t>(bytes.size() - 40, payload_length);
+    
     const std::uint8_t next_header = bytes[6];
     if (next_header != 6 && next_header != 17 && next_header != 58) {
         return std::unexpected(ParseError::Unsupported);
@@ -130,7 +131,7 @@ std::expected<IPv6Packet, ParseError> parse_ipv6(std::span<const std::uint8_t> b
         bytes[32], bytes[33], bytes[34], bytes[35],
         bytes[36], bytes[37], bytes[38], bytes[39]
     };
-    packet.payload = bytes.subspan(40, payload_length);
+    packet.payload = bytes.subspan(40, captured_payload_length);
 
     return packet;
 }
@@ -198,13 +199,10 @@ std::expected<UDPDatagram, ParseError> parse_udp(std::span<const std::uint8_t> b
         return std::unexpected(ParseError::Malformed);
     }
 
-    if (bytes.size() < udp_length) {
-        return std::unexpected(ParseError::Truncated);
-    }
+    const std::size_t payload_length = std::min<std::size_t>(bytes.size() - 8, udp_length - 8);
 
     const std::uint16_t source_port = read_u16(bytes, 0).value();
     const std::uint16_t destination_port = read_u16(bytes, 2).value();
-    const std::size_t payload_length = udp_length - 8;
 
     return UDPDatagram{
         .source_port = source_port,
