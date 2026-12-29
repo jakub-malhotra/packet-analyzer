@@ -4,6 +4,7 @@ project(packet-analyzer CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(ENABLE_TSAN "Enable ThreadSanitizer instead of AddressSanitizer" OFF)
 find_package(Threads REQUIRED)
 
 add_library(packet_parser src/parser.cpp)
@@ -14,14 +15,19 @@ add_executable(packet-analyzer src/main.cpp)
 target_link_libraries(flow_tracker PUBLIC packet_parser Threads::Threads)
 target_link_libraries(packet-analyzer PRIVATE packet_parser flow_tracker pcap Threads::Threads)
 
-target_compile_options(packet_parser PUBLIC
-    $<$<CONFIG:Debug>:-fsanitize=address,undefined>
-    $<$<CONFIG:Debug>:-fno-omit-frame-pointer>
-)
-
-target_link_options(packet_parser PUBLIC
-    $<$<CONFIG:Debug>:-fsanitize=address,undefined>
-)
+# AddressSanitizer and ThreadSanitizer conflict in the same binary so ENABLE_TSAN switches to race detection
+if (ENABLE_TSAN)
+    target_compile_options(packet_parser PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(packet_parser PUBLIC -fsanitize=thread)
+else()
+    target_compile_options(packet_parser PUBLIC
+        $<$<CONFIG:Debug>:-fsanitize=address,undefined>
+        $<$<CONFIG:Debug>:-fno-omit-frame-pointer>
+    )
+    target_link_options(packet_parser PUBLIC
+        $<$<CONFIG:Debug>:-fsanitize=address,undefined>
+    )
+endif()
 
 enable_testing()
 
