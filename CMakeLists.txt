@@ -4,13 +4,15 @@ project(packet-analyzer CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+find_package(Threads REQUIRED)
+
 add_library(packet_parser src/parser.cpp)
+add_library(flow_tracker src/flow_tracker.cpp src/packet_queue.cpp)
 target_include_directories(packet_parser PUBLIC include)
-add_library(flow_tracker src/flow_tracker.cpp)
 add_executable(packet-analyzer src/main.cpp)
 
-target_link_libraries(flow_tracker PUBLIC packet_parser)
-target_link_libraries(packet-analyzer PRIVATE packet_parser flow_tracker pcap)
+target_link_libraries(flow_tracker PUBLIC packet_parser Threads::Threads)
+target_link_libraries(packet-analyzer PRIVATE packet_parser flow_tracker pcap Threads::Threads)
 
 target_compile_options(packet_parser PUBLIC
     $<$<CONFIG:Debug>:-fsanitize=address,undefined>

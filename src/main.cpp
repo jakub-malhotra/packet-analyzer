@@ -1,20 +1,26 @@
-#include <pcap/pcap.h>
 #include <arpa/inet.h>
+#include <pcap/pcap.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <format>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <variant>
 #include <vector>
-#include "parser.hpp"
+
 #include "flow_tracker.hpp"
-#include <atomic>
-#include <csignal>
+#include "packet_queue.hpp"
+#include "parser.hpp"
 
 // Formats an ipv4 and ipv6 address with port 
 std::string format_endpoint(const Endpoint& endpoint) {
@@ -76,6 +82,79 @@ std::atomic<bool> stop_requested{false};
 
 void handle_interrupt_signal(int) {
     stop_requested.store(true);
+}
+
+void process_captured_packet(const CapturedPacket& captured_packet, FlowTracker& tracker) {
+    std::optional<IpAddress> source_address;
+    std::optional<IpAddress> destination_address;
+
+    std::uint8_t transport_protocol = 0;
+    std::span<const std::uint8_t> transport_payload{};
+
+    const std::span<const std::uint8_t> packet_bytes{
+        captured_packet.bytes.data(), captured_packet.captured_length};
+    const auto ethernet_frame = parse_ethernet(packet_bytes);
+
+    // ipv4 or ipv6
+    if (ethernet_frame && ethernet_frame->ether_type == 0x0800) {
+        const auto ipv4_packet = parse_ipv4(ethernet_frame->payload);
+
+        if (ipv4_packet) {
+            source_address = ipv4_packet->source_ip;
+            destination_address = ipv4_packet->destination_ip;
+            transport_protocol = ipv4_packet->protocol;
+            transport_payload = ipv4_packet->payload;
+        }
+    } else if (ethernet_frame && ethernet_frame->ether_type == 0x86DD) {
+        const auto ipv6_packet = parse_ipv6(ethernet_frame->payload);
+
+        if (ipv6_packet) {
+            source_address = ipv6_packet->source_ip;
+            destination_address = ipv6_packet->destination_ip;
+            transport_protocol = ipv6_packet->next_header;
+            transport_payload = ipv6_packet->payload;
+        }
+    }
+
+    if (source_address.has_value() && destination_address.has_value()) {
+        if (transport_protocol == 6) {
+            const auto tcp_segment = parse_tcp(transport_payload);
+            if (tcp_segment) {
+                // pass wire_length to match how wireshark tallies bytes
+                tracker.record_packet(
+                    Endpoint{*source_address, tcp_segment->source_port},
+                    Endpoint{*destination_address, tcp_segment->destination_port},
+                    6,
+                    captured_packet.wire_length,
+                    captured_packet.timestamp_microseconds,
+                    *tcp_segment);
+            }
+        } else if (transport_protocol == 17) {
+            const auto udp_datagram = parse_udp(transport_payload);
+            if (udp_datagram) {
+                tracker.record_packet(
+                    Endpoint{*source_address, udp_datagram->source_port},
+                    Endpoint{*destination_address, udp_datagram->destination_port},
+                    17,
+                    captured_packet.wire_length,
+                    captured_packet.timestamp_microseconds);
+            }
+        } else {
+            tracker.record_packet(
+                Endpoint{*source_address, 0},
+                Endpoint{*destination_address, 0},
+                transport_protocol,
+                captured_packet.wire_length,
+                captured_packet.timestamp_microseconds);
+        }
+    }
+}
+
+void run_worker(PacketQueue& packet_queue, FlowTracker& tracker) {
+    CapturedPacket captured_packet{};
+    while (packet_queue.pop(captured_packet)) {
+        process_captured_packet(captured_packet, tracker);
+    }
 }
 
 int main(int argc, char* argv[]) {
@@ -168,8 +247,11 @@ int main(int argc, char* argv[]) {
     struct pcap_pkthdr* header = nullptr;
     const u_char* data = nullptr;
 
-    // main parsing loop
+    // main capture loop
     FlowTracker tracker;
+    PacketQueue packet_queue;
+    std::thread worker_thread(run_worker, std::ref(packet_queue), std::ref(tracker));
+
     int read_result = 0;
     while (!stop_requested.load()) {
         read_result = pcap_next_ex(handle, &header, &data);
@@ -179,74 +261,23 @@ int main(int argc, char* argv[]) {
         if (read_result != 1) {
             break;
         }
-        // convert header timestamp to microseconds
-        const std::uint64_t timestamp_microseconds =
+
+        CapturedPacket captured_packet{};
+        const std::size_t bytes_to_copy =
+            std::min<std::size_t>(header->caplen, captured_packet.bytes.size());
+        std::memcpy(captured_packet.bytes.data(), data, bytes_to_copy);
+        captured_packet.captured_length = bytes_to_copy;
+        captured_packet.wire_length = header->len;
+        captured_packet.timestamp_microseconds =
             (static_cast<std::uint64_t>(header->ts.tv_sec) * 1'000'000ULL) +
             static_cast<std::uint64_t>(header->ts.tv_usec);
 
-        std::optional<IpAddress> source_address;
-        std::optional<IpAddress> destination_address;
-
-        std::uint8_t transport_protocol = 0;
-        std::span<const std::uint8_t> transport_payload{};
-
-        const std::span<const std::uint8_t> packet_bytes{data, header->caplen};
-        const auto ethernet_frame = parse_ethernet(packet_bytes);
-
-        // ipv4 or ipv6
-        if (ethernet_frame && ethernet_frame->ether_type == 0x0800) {
-            const auto ipv4_packet = parse_ipv4(ethernet_frame->payload);
-
-            if (ipv4_packet) {
-                source_address = ipv4_packet->source_ip;
-                destination_address = ipv4_packet->destination_ip;
-                transport_protocol = ipv4_packet->protocol;
-                transport_payload = ipv4_packet->payload;
-            }
-        } else if (ethernet_frame && ethernet_frame->ether_type == 0x86DD) {
-            const auto ipv6_packet = parse_ipv6(ethernet_frame->payload);
-
-            if (ipv6_packet) {
-                source_address = ipv6_packet->source_ip;
-                destination_address = ipv6_packet->destination_ip;
-                transport_protocol = ipv6_packet->next_header;
-                transport_payload = ipv6_packet->payload;
-            }
-        }
-
-        if (source_address.has_value() && destination_address.has_value()) {
-            if (transport_protocol == 6) {
-                const auto tcp_segment = parse_tcp(transport_payload);
-                if (tcp_segment) {
-                    // pass header->len to match how wireshark tallies bytes
-                    tracker.record_packet(
-                        Endpoint{*source_address, tcp_segment->source_port},
-                        Endpoint{*destination_address, tcp_segment->destination_port},
-                        6,
-                        header->len,
-                        timestamp_microseconds,
-                        *tcp_segment);
-                }
-            } else if (transport_protocol == 17) {
-                const auto udp_datagram = parse_udp(transport_payload);
-                if (udp_datagram) {
-                    tracker.record_packet(
-                        Endpoint{*source_address, udp_datagram->source_port},
-                        Endpoint{*destination_address, udp_datagram->destination_port},
-                        17,
-                        header->len,
-                        timestamp_microseconds);
-                }
-            } else {
-                    tracker.record_packet(
-                    Endpoint{*source_address, 0},
-                    Endpoint{*destination_address, 0},
-                    transport_protocol,
-                    header->len,
-                    timestamp_microseconds);
-            }
-        }
+        packet_queue.push(captured_packet);
     }
+
+    // wake the worked so it can drain the queue and exit
+    packet_queue.close();
+    worker_thread.join();
 
     // error check
     if (read_result == -1 && !stop_requested.load()) {
