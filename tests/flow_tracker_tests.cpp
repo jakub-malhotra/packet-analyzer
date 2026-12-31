@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <cstdint>
+#include <thread>
 #include "parser.hpp"
 #include "flow_tracker.hpp"
+#include "ring_buffer.hpp"
 
 TEST(FlowTrackerTest, MergesBidirectionalTrafficIntoOneFlow) {
     FlowTracker tracker;
@@ -91,4 +93,61 @@ TEST(FlowTrackerTest, EvictsOldestFlowWhenTableLimitReached) {
 
     const FlowKey oldest_key = make_flow_key(client_one, server, 6).key;
     EXPECT_FALSE(tracker.flows().contains(oldest_key));
+}
+
+TEST(RingBufferTest, WrapsAroundAndRejectsWhenFull) {
+    // 4 slots = holds max 3 packets, 1 gap slot separates full from empty
+    PacketRingBuffer ring(4);
+
+    CapturedPacket packet_one{};
+    packet_one.wire_length = 10;
+    CapturedPacket packet_two{};
+    packet_two.wire_length = 20;
+    CapturedPacket packet_three{};
+    packet_three.wire_length = 30;
+    CapturedPacket packet_four{};
+    packet_four.wire_length = 40;
+
+    // Push 3 packets should succeed
+    EXPECT_TRUE(ring.try_push(packet_one));
+    EXPECT_TRUE(ring.try_push(packet_two));
+    EXPECT_TRUE(ring.try_push(packet_three));
+
+    // Push a 4th packet should fail
+    EXPECT_FALSE(ring.try_push(packet_four));
+
+    // Pop 1 packet should return oldest
+    CapturedPacket popped_packet{};
+    EXPECT_TRUE(ring.try_pop(popped_packet));
+    EXPECT_EQ(popped_packet.wire_length, 10);
+
+    // Push 1 more packet should succeed (circular wrap around)
+    EXPECT_TRUE(ring.try_push(packet_four));
+}
+
+TEST(RingBufferTest, TransfersTenThousandPacketsAcrossThreadsWithoutRaces) {
+    constexpr std::uint32_t kTotalPackets = 10'000;
+    
+    // Small 64-slot ring forces hundreds of wrap-arounds under contention
+    PacketRingBuffer ring(64);
+
+    std::thread consumer([&ring]() {
+        CapturedPacket popped_packet{};
+        for (std::uint32_t expected = 0; expected < kTotalPackets; ++expected) {
+            while (!ring.try_pop(popped_packet)) {
+                std::this_thread::yield();
+            }
+            EXPECT_EQ(popped_packet.wire_length, expected);
+        }
+    });
+
+    CapturedPacket packet{};
+    for (std::uint32_t index = 0; index < kTotalPackets; ++index) {
+        packet.wire_length = index;
+        while (!ring.try_push(packet)) {
+            std::this_thread::yield();
+        }
+    }
+
+    consumer.join();
 }

@@ -8,7 +8,7 @@ option(ENABLE_TSAN "Enable ThreadSanitizer instead of AddressSanitizer" OFF)
 find_package(Threads REQUIRED)
 
 add_library(packet_parser src/parser.cpp)
-add_library(flow_tracker src/flow_tracker.cpp src/packet_queue.cpp)
+add_library(flow_tracker src/flow_tracker.cpp src/packet_queue.cpp src/ring_buffer.cpp)
 target_include_directories(packet_parser PUBLIC include)
 add_executable(packet-analyzer src/main.cpp)
 

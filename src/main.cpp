@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "flow_tracker.hpp"
-#include "packet_queue.hpp"
+#include "ring_buffer.hpp"
 #include "parser.hpp"
 
 // Formats an ipv4 and ipv6 address with port 
@@ -150,9 +150,18 @@ void process_captured_packet(const CapturedPacket& captured_packet, FlowTracker&
     }
 }
 
-void run_worker(PacketQueue& packet_queue, FlowTracker& tracker) {
+void run_worker(PacketRingBuffer& ring_buffer, const std::atomic<bool>& capture_finished, FlowTracker& tracker) {
     CapturedPacket captured_packet{};
-    while (packet_queue.pop(captured_packet)) {
+    while (capture_finished.load(std::memory_order_acquire)) {
+        if (!ring_buffer.try_pop(captured_packet)) {
+            process_captured_packet(captured_packet, tracker);
+        } else {
+            std::this_thread::yield();
+        }
+    }
+
+    // Pop any remaining packets after capture finishes
+    while (ring_buffer.try_pop(captured_packet)) {
         process_captured_packet(captured_packet, tracker);
     }
 }
@@ -249,8 +258,15 @@ int main(int argc, char* argv[]) {
 
     // main capture loop
     FlowTracker tracker;
-    PacketQueue packet_queue;
-    std::thread worker_thread(run_worker, std::ref(packet_queue), std::ref(tracker));
+    PacketRingBuffer ring_buffer;
+    std::atomic<bool> capture_finished{false};
+    std::uint64_t ring_drops = 0;
+
+    std::thread worker_thread(
+        run_worker,
+        std::ref(ring_buffer),
+        std::cref(capture_finished),
+        std::ref(tracker));
 
     int read_result = 0;
     while (!stop_requested.load()) {
@@ -272,11 +288,19 @@ int main(int argc, char* argv[]) {
             (static_cast<std::uint64_t>(header->ts.tv_sec) * 1'000'000ULL) +
             static_cast<std::uint64_t>(header->ts.tv_usec);
 
-        packet_queue.push(captured_packet);
+        if (!interface_name.empty()) {
+            if (!ring_buffer.try_push(captured_packet)) {
+                ++ring_drops;
+            }
+        } else {
+            while (!ring_buffer.try_push(captured_packet)) {
+                std::this_thread::yield();
+            }
+        }
     }
 
-    // wake the worked so it can drain the queue and exit
-    packet_queue.close();
+    // signal the worker so it can drain the ring buffer and exit
+    capture_finished.store(true, std::memory_order_release);
     worker_thread.join();
 
     // error check
