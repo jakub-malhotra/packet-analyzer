@@ -152,8 +152,8 @@ void process_captured_packet(const CapturedPacket& captured_packet, FlowTracker&
 
 void run_worker(PacketRingBuffer& ring_buffer, const std::atomic<bool>& capture_finished, FlowTracker& tracker) {
     CapturedPacket captured_packet{};
-    while (capture_finished.load(std::memory_order_acquire)) {
-        if (!ring_buffer.try_pop(captured_packet)) {
+    while (!capture_finished.load(std::memory_order_acquire)) {
+        if (ring_buffer.try_pop(captured_packet)) {
             process_captured_packet(captured_packet, tracker);
         } else {
             std::this_thread::yield();
@@ -371,6 +371,10 @@ int main(int argc, char* argv[]) {
 
     if (tracker.evicted_flows() > 0) {
         std::cout << "Evicted flows: " << tracker.evicted_flows() << '\n';
+    }
+
+    if (ring_drops > 0) {
+        std::cout << "Ring buffer drops: " << ring_drops << '\n';
     }
 
     return 0;
