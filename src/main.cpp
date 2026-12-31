@@ -10,6 +10,7 @@
 #include <format>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -84,6 +85,69 @@ void handle_interrupt_signal(int) {
     stop_requested.store(true);
 }
 
+std::optional<FlowKey> extract_flow_key(const CapturedPacket& captured_packet) {
+    std::optional<IpAddress> source_address;
+    std::optional<IpAddress> destination_address;
+
+    std::uint8_t transport_protocol = 0;
+    std::span<const std::uint8_t> transport_payload{};
+
+    const std::span<const std::uint8_t> packet_bytes{
+        captured_packet.bytes.data(), captured_packet.captured_length};
+    const auto ethernet_frame = parse_ethernet(packet_bytes);
+
+    if (ethernet_frame && ethernet_frame->ether_type == 0x0800) {
+        const auto ipv4_packet = parse_ipv4(ethernet_frame->payload);
+
+        if (ipv4_packet) {
+            source_address = ipv4_packet->source_ip;
+            destination_address = ipv4_packet->destination_ip;
+            transport_protocol = ipv4_packet->protocol;
+            transport_payload = ipv4_packet->payload;
+        }
+    } else if (ethernet_frame && ethernet_frame->ether_type == 0x86DD) {
+        const auto ipv6_packet = parse_ipv6(ethernet_frame->payload);
+
+        if (ipv6_packet) {
+            source_address = ipv6_packet->source_ip;
+            destination_address = ipv6_packet->destination_ip;
+            transport_protocol = ipv6_packet->next_header;
+            transport_payload = ipv6_packet->payload;
+        }
+    }
+
+    if (!source_address.has_value() || !destination_address.has_value()) {
+        return std::nullopt;
+    }
+
+    std::uint16_t source_port = 0;
+    std::uint16_t destination_port = 0;
+
+    if (transport_protocol == 6) {
+        const auto tcp_segment = parse_tcp(transport_payload);
+        if (!tcp_segment) {
+            return std::nullopt;
+        }
+        source_port = tcp_segment->source_port;
+        destination_port = tcp_segment->destination_port;
+    } else if (transport_protocol == 17) {
+        const auto udp_datagram = parse_udp(transport_payload);
+        if (!udp_datagram) {
+            return std::nullopt;
+        }
+        source_port = udp_datagram->source_port;
+        destination_port = udp_datagram->destination_port;
+    }
+
+    Endpoint source_endpoint{*source_address, source_port};
+    Endpoint destination_endpoint{*destination_address, destination_port};
+    if (destination_endpoint < source_endpoint) {
+        std::swap(source_endpoint, destination_endpoint);
+    }
+
+    return FlowKey{source_endpoint, destination_endpoint, transport_protocol};
+}
+
 void process_captured_packet(const CapturedPacket& captured_packet, FlowTracker& tracker) {
     std::optional<IpAddress> source_address;
     std::optional<IpAddress> destination_address;
@@ -150,6 +214,13 @@ void process_captured_packet(const CapturedPacket& captured_packet, FlowTracker&
     }
 }
 
+struct WorkerContext {
+    PacketRingBuffer ring_buffer;
+    FlowTracker tracker;
+    std::uint64_t ring_drops = 0;
+    std::thread thread;
+};
+
 void run_worker(PacketRingBuffer& ring_buffer, const std::atomic<bool>& capture_finished, FlowTracker& tracker) {
     CapturedPacket captured_packet{};
     while (!capture_finished.load(std::memory_order_acquire)) {
@@ -173,6 +244,7 @@ int main(int argc, char* argv[]) {
     std::string capture_path;
     std::string interface_name;
     std::size_t top_count = 10;
+    std::size_t worker_count = 1;
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument = argv[index];
 
@@ -191,12 +263,22 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        std::cerr << "Usage: " << argv[0] << " -r <capture.pcap> [--top <count>]\n";
+        if (argument == "--workers" && index + 1 < argc) {
+            worker_count = std::stoull(argv[++index]);
+            continue;
+        }
+
+        std::cerr << "Usage: " << argv[0] << " -r <capture.pcap> [--top <count>] [--workers <count>]\n";
         return 1;
     }
 
     if (capture_path.empty() == interface_name.empty()) {
-        std::cerr << "Usage: " << argv[0] << " (-r <capture.pcap> | -i <interface>) [--top <count>]\n";
+        std::cerr << "Usage: " << argv[0] << " (-r <capture.pcap> | -i <interface>) [--top <count>] [--workers <count>]\n";
+        return 1;
+    }
+
+    if (worker_count == 0) {
+        std::cerr << "Error: --workers must be at least 1.\n";
         return 1;
     }
 
@@ -257,16 +339,20 @@ int main(int argc, char* argv[]) {
     const u_char* data = nullptr;
 
     // main capture loop
-    FlowTracker tracker;
-    PacketRingBuffer ring_buffer;
     std::atomic<bool> capture_finished{false};
-    std::uint64_t ring_drops = 0;
+    std::vector<std::unique_ptr<WorkerContext>> worker_contexts;
+    worker_contexts.reserve(worker_count);
 
-    std::thread worker_thread(
-        run_worker,
-        std::ref(ring_buffer),
-        std::cref(capture_finished),
-        std::ref(tracker));
+    for (std::size_t worker_index = 0; worker_index < worker_count; ++worker_index) {
+        auto worker_context = std::make_unique<WorkerContext>();
+        worker_context->thread = std::thread(
+            run_worker,
+            std::ref(worker_context->ring_buffer),
+            std::cref(capture_finished),
+            std::ref(worker_context->tracker));
+
+        worker_contexts.push_back(std::move(worker_context));
+    }
 
     int read_result = 0;
     while (!stop_requested.load()) {
@@ -288,20 +374,30 @@ int main(int argc, char* argv[]) {
             (static_cast<std::uint64_t>(header->ts.tv_sec) * 1'000'000ULL) +
             static_cast<std::uint64_t>(header->ts.tv_usec);
 
+        const std::optional<FlowKey> flow_key = extract_flow_key(captured_packet);
+        if (!flow_key.has_value()) {
+            continue;
+        }
+
+        const std::size_t worker_index = FlowKeyHash{}(*flow_key) % worker_count;
+        WorkerContext& target_worker = *worker_contexts[worker_index];
+
         if (!interface_name.empty()) {
-            if (!ring_buffer.try_push(captured_packet)) {
-                ++ring_drops;
+            if (!target_worker.ring_buffer.try_push(captured_packet)) {
+                ++target_worker.ring_drops;
             }
         } else {
-            while (!ring_buffer.try_push(captured_packet)) {
+            while (!target_worker.ring_buffer.try_push(captured_packet)) {
                 std::this_thread::yield();
             }
         }
     }
 
-    // signal the worker so it can drain the ring buffer and exit
+    // signal the workers so they can drain their ring buffers and exit
     capture_finished.store(true, std::memory_order_release);
-    worker_thread.join();
+    for (auto& worker_context : worker_contexts) {
+        worker_context->thread.join();
+    }
 
     // error check
     if (read_result == -1 && !stop_requested.load()) {
@@ -313,10 +409,17 @@ int main(int argc, char* argv[]) {
     pcap_close(handle);
 
     // hash tables cant be sorted in place so move to vector and sort there
+    std::size_t total_flow_count = 0;
+    for (const auto& worker_context : worker_contexts) {
+        total_flow_count += worker_context->tracker.flows().size();
+    }
+
     std::vector<RankedFlow> ranked_flows;
-    ranked_flows.reserve(tracker.flows().size());
-    for (const auto& [key, record] : tracker.flows()) {
-        ranked_flows.push_back(RankedFlow{key, record});
+    ranked_flows.reserve(total_flow_count);
+    for (const auto& worker_context : worker_contexts) {
+        for (const auto& [key, record] : worker_context->tracker.flows()) {
+            ranked_flows.push_back(RankedFlow{key, record});
+        }
     }
 
     std::sort(ranked_flows.begin(), ranked_flows.end(), has_more_bytes);
@@ -369,12 +472,19 @@ int main(int argc, char* argv[]) {
             format_tcp_state(flow.record.tcp_state));
     }
 
-    if (tracker.evicted_flows() > 0) {
-        std::cout << "Evicted flows: " << tracker.evicted_flows() << '\n';
+    std::uint64_t total_evicted_flows = 0;
+    std::uint64_t total_ring_drops = 0;
+    for (const auto& worker_context : worker_contexts) {
+        total_evicted_flows += worker_context->tracker.evicted_flows();
+        total_ring_drops += worker_context->ring_drops;
     }
 
-    if (ring_drops > 0) {
-        std::cout << "Ring buffer drops: " << ring_drops << '\n';
+    if (total_evicted_flows > 0) {
+        std::cout << "Evicted flows: " << total_evicted_flows << '\n';
+    }
+
+    if (total_ring_drops > 0) {
+        std::cout << "Ring buffer drops: " << total_ring_drops << '\n';
     }
 
     return 0;
