@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
@@ -221,6 +222,28 @@ struct WorkerContext {
     std::thread thread;
 };
 
+// only called from the capture thread so reading ring_drops needs no atomics
+// write live stats to stderr so stdout stays clean for the final top flows table
+void print_capture_stats(
+    pcap_t* handle,
+    const std::vector<std::unique_ptr<WorkerContext>>& worker_contexts) {
+    struct pcap_stat capture_stats{};
+    if (pcap_stats(handle, &capture_stats) != 0) {
+        std::cerr << "Error reading capture stats: " << pcap_geterr(handle) << '\n';
+        return;
+    }
+
+    std::uint64_t total_ring_drops = 0;
+    for (const auto& worker_context : worker_contexts) {
+        total_ring_drops += worker_context->ring_drops;
+    }
+
+    std::cerr << "[stats] recv=" << capture_stats.ps_recv
+              << " kernel_drops=" << capture_stats.ps_drop
+              << " if_drops=" << capture_stats.ps_ifdrop
+              << " ring_drops=" << total_ring_drops << '\n';
+}
+
 void run_worker(PacketRingBuffer& ring_buffer, const std::atomic<bool>& capture_finished, FlowTracker& tracker) {
     CapturedPacket captured_packet{};
     while (!capture_finished.load(std::memory_order_acquire)) {
@@ -355,8 +378,22 @@ int main(int argc, char* argv[]) {
     }
 
     int read_result = 0;
+    const bool is_live_capture = !interface_name.empty();
+    auto last_stats_time = std::chrono::steady_clock::now();
+    constexpr auto stats_interval = std::chrono::seconds(2);
+
     while (!stop_requested.load()) {
         read_result = pcap_next_ex(handle, &header, &data);
+
+        // print kernel and ring-buffer stats even during quiet timeouts
+        if (is_live_capture) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_stats_time >= stats_interval) {
+                print_capture_stats(handle, worker_contexts);
+                last_stats_time = now;
+            }
+        }
+
         if (read_result == 0) {
             continue;
         }
@@ -382,7 +419,7 @@ int main(int argc, char* argv[]) {
         const std::size_t worker_index = FlowKeyHash{}(*flow_key) % worker_count;
         WorkerContext& target_worker = *worker_contexts[worker_index];
 
-        if (!interface_name.empty()) {
+        if (is_live_capture) {
             if (!target_worker.ring_buffer.try_push(captured_packet)) {
                 ++target_worker.ring_drops;
             }
@@ -391,6 +428,11 @@ int main(int argc, char* argv[]) {
                 std::this_thread::yield();
             }
         }
+    }
+
+    // print final snapshot before closing the live pcap handle
+    if (is_live_capture) {
+        print_capture_stats(handle, worker_contexts);
     }
 
     // signal the workers so they can drain their ring buffers and exit
